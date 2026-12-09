@@ -1,25 +1,28 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use hyper::{Body, Request, Response, Server};
 use hyper::service::{make_service_fn, service_fn};
 use wmclient::WmClient;
 
-/// Creates a new `WmClient` instance and returns it wrapped in an `Arc<Mutex<WmClient>>`.
+/// Creates a new `WmClient` instance and returns it wrapped in an `Arc<WmClient>`.
 ///
 /// This function initializes a new WURFL microservice client API for Rust. It takes no arguments and
-/// returns the client instance wrapped in a thread-safe `Arc<Mutex<WmClient>>`. If there is an error
-/// initializing the client, the function will panic with the error message.
+/// returns the client instance wrapped in an `Arc<WmClient>`. The lookup methods take `&self`, so the
+/// client can be shared by many threads without a `Mutex`. If there is an error initializing the client,
+/// the function will panic with the error message.
 ///
 /// The created client instance is printed to the console, displaying the API version.
-fn create_wm_client() -> Arc<Mutex<WmClient>> {
+fn create_wm_client() -> Arc<WmClient> {
     let wmclient_res = WmClient::new("http", "localhost", "8080","");
-    let wm_client = match wmclient_res {
+    let mut wm_client = match wmclient_res {
         Ok(wm_client) => wm_client,
         Err(error) => panic!("Problem initializing wurfl microservice client: {:?}", error),
     };
     println!("Created WURFL microservice client API for Rust version: {}", wm_client.get_api_version());
-    Arc::new(Mutex::new(wm_client))
+    // configuration methods (cache size, requested capabilities) take &mut self: call them before sharing the client
+    wm_client.set_cache_size(100000);
+    Arc::new(wm_client)
 }
 
 #[tokio::main]
@@ -66,10 +69,10 @@ pub async fn main() {
 ///
 /// # Returns
 /// A string containing the detected device information, including the WURFL ID and the complete device name.
-async fn detect(req: Request<Body>, safe_client: Arc<Mutex<WmClient>>) -> String {
+async fn detect(req: Request<Body>, safe_client: Arc<WmClient>) -> String {
     tokio::task::spawn_blocking(move || {
-        let mut client_guard = safe_client.lock().unwrap();
-        let device = match client_guard.lookup_headers(req.headers()) {
+        // lookup_headers_shared returns the cached device without copying it
+        let device = match safe_client.lookup_headers_shared(req.headers()) {
             Ok(d) => d,
             Err(_) => panic!("Error during lookup")
         };

@@ -12,7 +12,10 @@ This is the Rust Client API for accessing the WURFL Microservice. The API is rel
 
 - [WURFL Microservice for Google Cloud Platform](https://console.cloud.google.com/marketplace/browse?filter=partner:ScientiaMobile%20Inc.&q=WURFL%20Microservice)
 
-Compiling the WURFL microservice client requires Rust 1.48 or above.
+Compiling the WURFL microservice client requires a Rust toolchain that supports edition 2024 (Rust 1.85 or above),
+because some current dependencies need it. It is tested with Rust 1.100.
+
+See [Usage notes](#usage-notes) for threads, async runtimes, caching and timeouts.
 
 The Example project contains an example of client api usage for a console application :
 
@@ -160,6 +163,70 @@ fn main() {
     }
 }
 ```
+
+# Usage notes
+
+## Blocking client, async runtimes
+The client is blocking (it uses the `reqwest` blocking API). Do not create or call it directly inside an async runtime
+such as Tokio: the blocking HTTP client can panic there. Use `tokio::task::spawn_blocking` (see `examples/web_server_example.rs`).
+
+## Sharing one client between threads
+The lookup methods (`lookup_useragent`, `lookup_headers`, `lookup_device_id` and their `_shared` variants) and the
+enumeration methods take `&self`. Configure the client first (`set_cache_size`, `set_cache_type`,
+`set_requested_capabilities`, `set_http_timeout` take `&mut self`), then share it as `Arc<WmClient>`. No `Mutex` is
+needed. Code that uses `Arc<Mutex<WmClient>>` still works, but each lookup then waits for the others, HTTP round trip
+included.
+
+## Lookups
+- `lookup_headers` accepts any `IntoIterator` of `(name, value)` pairs, for example a `HashMap<String, String>` or a
+  Hyper `HeaderMap`. Header names are case-insensitive. Only the headers the server uses are sent. A value that is not
+  valid UTF-8 is converted with `String::from_utf8_lossy`.
+- A server error (HTTP error status, or an error message in the response) is returned as `WmError` with the server
+  message. An error response is never cached.
+- The enumeration methods (`get_all_oses`, `get_all_device_makes`, `get_all_devices_for_make`,
+  `get_all_versions_for_os`) return sorted lists. The data is downloaded once, also when many threads call at the same
+  time, and is downloaded again after the server loads a new WURFL file.
+
+## Requested capabilities
+`set_requested_static_capabilities`, `set_requested_virtual_capabilities` and `set_requested_capabilities` ignore names
+that the server does not know. With `set_requested_static_capabilities` or `set_requested_virtual_capabilities`, a list
+with only unknown names keeps the previous list. With `set_requested_capabilities`, a list with only unknown names, or
+`None`, makes the server return all capabilities.
+
+## Cache
+The cache is off by default. `set_cache_size(n)` turns on a user-agent (headers) cache of `n` entries and a device-id
+cache of 20000 entries. Both are cleared when the server loads a new WURFL file (the client checks this on each lookup
+and on `get_info`).
+
+- **Copy or shared result.** `lookup_useragent`, `lookup_headers` and `lookup_device_id` return a copy of the cached
+  device. With many capabilities (all of them is the default) the copy is the main cost of a cache hit. The variants
+  `lookup_useragent_shared`, `lookup_headers_shared` and `lookup_device_id_shared` return an `Arc<JSONDeviceData>`
+  without a copy.
+- **Key type.** `set_cache_type(CacheKeyType::Plain)` (default) uses the header text as the cache key: fastest, more
+  memory. `set_cache_type(CacheKeyType::Md5Hashed)` uses a 32-character MD5 digest: less memory with long headers,
+  slower lookups. Changing the key type clears the caches.
+- **Statistics.** `get_cache_stats()` returns hit and miss counters; `reset_cache_stats()` sets them to zero.
+
+Measured with one thread against a local server, 5 requested capabilities (µs per lookup, cache hit):
+
+| | user-agent | all headers |
+|---|---:|---:|
+| `Plain` | 0.46 to 0.51 | 1.7 to 2.3 |
+| `Md5Hashed` | 1.2 | 2.5 to 3.0 |
+| `Plain`, `_shared` lookup | 0.17 | 1.4 |
+
+With all capabilities a cache hit takes about 30 µs with the copy and 0.2 µs with the `_shared` lookup.
+Memory, all headers, 74230 cache entries: about 127 MB with `Plain` and 94 MB with `Md5Hashed` (process maximum).
+
+## Timeouts
+`set_http_timeout(conn_timeout, rw_timeout)` takes **milliseconds**. Defaults: 10000 (connect) and 60000 (request).
+
+# Tests
+- `cargo test --lib`: unit tests. Most of them use a local stub HTTP server. The cache-invalidation tests in
+  `src/wmclient_internal_test.rs` need a running WURFL Microservice server (see below).
+- `cargo test --test cache_test`: cache tests, no server needed.
+- `cargo test --test wmclient_test`: integration tests. They need a running WURFL Microservice server, by default on
+  `localhost:8080`. Set `WM_HOST` and `WM_PORT` to use another one.
 
 # Crates.io distribution note
 `wmclient` package distributed via [crates.io](https://crates.io/search?q=wmclient) does **not** contain unit tests or examples.

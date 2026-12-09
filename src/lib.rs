@@ -1,13 +1,9 @@
-use lru::LruCache;
-use std::collections::HashMap;
-use std::str::from_utf8;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use reqwest::blocking::Response;
-use reqwest::Error;
-include!("./wmclient.rs");
-include!("./model.rs");
-include!("./cache.rs");
+//! Client for the WURFL Microservice server (by ScientiaMobile, Inc.): device detection from user-agent,
+//! HTTP headers or WURFL device id, with an optional client-side cache.
+mod cache;
+mod model;
+mod wmclient;
 
-#[cfg(test)]
-mod wmclient_internal_test;
+pub use crate::cache::Cache;
+pub use crate::model::{CacheKeyType, CacheStats, JSONDeviceData, JSONInfoData, JSONModelMktName, WmError};
+pub use crate::wmclient::{WmClient, DEVICE_ID_CACHE_TYPE, USERAGENT_CACHE_TYPE};
