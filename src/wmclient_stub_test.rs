@@ -579,6 +579,16 @@ fn cache_type_default_is_plain() {
 }
 
 #[test]
+fn get_cache_type_returns_the_value_set() {
+    let server = healthy_server();
+    let mut client = server.client();
+    client.set_cache_type(CacheKeyType::Md5Hashed);
+    assert_eq!(CacheKeyType::Md5Hashed, client.get_cache_type());
+    client.set_cache_type(CacheKeyType::Plain);
+    assert_eq!(CacheKeyType::Plain, client.get_cache_type());
+}
+
+#[test]
 fn cache_key_plain_holds_the_header_values() {
     let server = healthy_server();
     let client = server.client();
