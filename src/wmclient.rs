@@ -46,17 +46,12 @@ pub struct WmClient {
     pub important_headers: Vec<String>,
     // Internal caches
     _cache: Option<Cache>,
-    // Maps concat headers (mainly UA) -> JSONDeviceData
-    // Stores the result of time consuming call getAllMakeModel
-    _make_models: Mutex<Vec<JSONMakeModel>>,
-    // List of device manufacturers
-    _device_makes: Mutex<Vec<String>>,
-    _device_makes_map: Mutex<HashMap<String, Vec<JSONModelMktName>>>,
-    // Map that associates os name to JSONDeviceOsVersions objects
-    _device_os_versions_map: Mutex<HashMap<String, Vec<String>>>,
-    // List of all device OSes
-    _device_oses: Mutex<Vec<String>>,
-    // held during the download of the enumeration data, so that concurrent first calls download it once
+    // Enumeration data, downloaded on the first call. Each list and its map are in one Mutex, so that they are
+    // always filled and cleared together.
+    _os_data: Mutex<OsData>,
+    _makes_data: Mutex<MakesData>,
+    // held during the download of the enumeration data, so that concurrent first calls download it once,
+    // and by the clear, so that data downloaded before a server reload is not stored after the clear
     _os_load_lock: Mutex<()>,
     _makes_load_lock: Mutex<()>,
     // load time of the WURFL file on the server: when it changes, the caches are cleared
@@ -64,6 +59,20 @@ pub struct WmClient {
     _cache_key_type: CacheKeyType,
     _stats: StatsCounters,
     _http_client: reqwest::blocking::Client,
+}
+
+// All device OS names (sorted) and the versions of each OS. Empty when not downloaded.
+#[derive(Default)]
+struct OsData {
+    oses: Vec<String>,
+    versions: HashMap<String, Vec<String>>,
+}
+
+// All device makes (sorted) and the models of each make (sorted). Empty when not downloaded.
+#[derive(Default)]
+struct MakesData {
+    makes: Vec<String>,
+    models: HashMap<String, Vec<JSONModelMktName>>,
 }
 
 // Cache hit and miss counters. Counted only when a cache is set (see set_cache_size).
@@ -120,11 +129,6 @@ impl WmClient {
         let req_v_cap = vec![];
         let v_cap = vec![];
         let i_h = vec![];
-        let mk_md = vec![];
-        let d_mk = vec![];
-        let d_mm = HashMap::new();
-        let d_ovm = HashMap::new();
-        let d_oses = vec![];
 
         let http_client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_millis(DEFAULT_CONN_TIMEOUT))
@@ -143,11 +147,8 @@ impl WmClient {
             requested_virtual_caps: Some(req_v_cap),
             important_headers: i_h,
             _cache: None,
-            _make_models: Mutex::new(mk_md),
-            _device_makes: Mutex::new(d_mk),
-            _device_makes_map: Mutex::new(d_mm),
-            _device_os_versions_map: Mutex::new(d_ovm),
-            _device_oses: Mutex::new(d_oses),
+            _os_data: Mutex::new(OsData::default()),
+            _makes_data: Mutex::new(MakesData::default()),
             _os_load_lock: Mutex::new(()),
             _makes_load_lock: Mutex::new(()),
             _ltime: Mutex::new("0".to_string()),
@@ -172,7 +173,7 @@ impl WmClient {
 
     /// Returns the version of this Rust client API
     pub fn get_api_version(&self) -> &str {
-        "0.3.0"
+        "0.3.1"
     }
 
     /// sets the overall HTTP timeout in milliseconds
@@ -214,12 +215,13 @@ impl WmClient {
     /// ```
     /// If the server reports that it loaded the WURFL file again, the client caches are cleared.
     pub fn get_info(&self) -> Result<JSONInfoData, WmError> {
+        let ltime_before = lock_any(&self._ltime).clone();
         let response = self.internal_get("/v2/getinfo/json")?;
 
         let info_res = response.json::<JSONInfoData>();
         if info_res.is_ok() {
             let info = info_res.unwrap();
-            self._clear_caches_if_needed(info.ltime.as_str());
+            self._sync_ltime(ltime_before.as_str(), info.ltime.as_str(), || {});
             return Ok(info);
         } else {
             let serde_err = info_res.err();
@@ -251,9 +253,7 @@ impl WmClient {
         let json_request = Request::new(Some(headers),
                                         self.requested_static_caps.clone(),
                                         self.requested_virtual_caps.clone(), None);
-        let device = Arc::new(self._internal_lookup(json_request, "/v2/lookupuseragent/json")?);
-        self._cache_put(USERAGENT_CACHE_TYPE, cache_key, &device);
-        Ok(device)
+        self._internal_lookup(json_request, "/v2/lookupuseragent/json", USERAGENT_CACHE_TYPE, cache_key)
     }
 
     /// lookup_device_id - Searches WURFL device data using its wurfl_id value.
@@ -272,9 +272,7 @@ impl WmClient {
         let json_request = Request::new(None,
                                         self.requested_static_caps.clone(),
                                         self.requested_virtual_caps.clone(), Some(device_id.clone()));
-        let device = Arc::new(self._internal_lookup(json_request, "/v2/lookupdeviceid/json")?);
-        self._cache_put(DEVICE_ID_CACHE_TYPE, device_id, &device);
-        Ok(device)
+        self._internal_lookup(json_request, "/v2/lookupdeviceid/json", DEVICE_ID_CACHE_TYPE, device_id)
     }
 
     /// lookup_headers - Performs a device detection based on HTTP request headers that can be passed in any data structures that implement the
@@ -316,9 +314,7 @@ impl WmClient {
             }
         }
         let request = Request::new(Some(headers), self.requested_static_caps.clone(), self.requested_virtual_caps.clone(), None);
-        let device = Arc::new(self._internal_lookup(request, "/v2/lookuprequest/json")?);
-        self._cache_put(USERAGENT_CACHE_TYPE, cache_key, &device);
-        Ok(device)
+        self._internal_lookup(request, "/v2/lookuprequest/json", USERAGENT_CACHE_TYPE, cache_key)
     }
 
     /// Sets how the key of the user-agent (headers) cache is built. Default: `CacheKeyType::Plain`.
@@ -360,23 +356,26 @@ impl WmClient {
 
     /// Clear all the caches in this client
     pub fn clear_caches(&mut self) {
-        self._clear_all_caches();
+        self._clear_lookup_caches();
+        self._clear_enumeration_data();
     }
 
-    // Clears the lookup caches and the enumeration data. Needs only &self, so that get_info can call it.
-    fn _clear_all_caches(&self) {
-        // This one clears the caches that associates headers to devices and WURFL IDs to devices
+    // Clears the caches of the lookups (headers -> device, WURFL ID -> device).
+    fn _clear_lookup_caches(&self) {
         if let Some(cache) = self._cache.as_ref() {
             cache.clear();
         }
+    }
 
-        // the following calls clear frequently used "enumeration fields" which is very time consuming
-        // to download every time. A poisoned lock is used anyway: the data is cleared, so nothing half written stays.
-        lock_any(&self._make_models).clear();
-        lock_any(&self._device_makes).clear();
-        lock_any(&self._device_makes_map).clear();
-        lock_any(&self._device_oses).clear();
-        lock_any(&self._device_os_versions_map).clear();
+    // Clears the enumeration data. It waits for a running download: data downloaded before a server reload must
+    // not be stored after the clear. A poisoned lock is used anyway: the data is cleared, so nothing half written stays.
+    fn _clear_enumeration_data(&self) {
+        {
+            let _loading = lock_any(&self._os_load_lock);
+            *lock_any(&self._os_data) = OsData::default();
+        }
+        let _loading = lock_any(&self._makes_load_lock);
+        *lock_any(&self._makes_data) = MakesData::default();
     }
 
     /// Sets the new cache size. Changing cache size will result in a cache purge.
@@ -505,10 +504,11 @@ impl WmClient {
         self.clear_caches();
     }
 
-    // Sends a lookup request. A response with an HTTP error status or with a server error message is returned as
-    // WmError. When the response carries a new ltime, the caches are cleared before the caller stores the result.
-    fn _internal_lookup(&self, request: Request, path: &str) -> Result<JSONDeviceData, WmError> {
+    // Sends a lookup request and stores the device in the cache `cache_type` with `cache_key`. A response with an
+    // HTTP error status or with a server error message is returned as WmError and is not cached.
+    fn _internal_lookup(&self, request: Request, path: &str, cache_type: &str, cache_key: String) -> Result<Arc<JSONDeviceData>, WmError> {
         let url = self._create_url(path);
+        let ltime_before = lock_any(&self._ltime).clone();
 
         let response = self._http_client.post(url.as_str())
             .header("Content-type", DEFAULT_CONTENT_TYPE)
@@ -521,21 +521,35 @@ impl WmClient {
         if !device.error.is_empty() {
             return Err(WmError { msg: device.error });
         }
-        // check if server WURFL.xml has been updated and, if so, clear caches
-        self._clear_caches_if_needed(device.ltime.as_str());
+        let device = Arc::new(device);
+        self._sync_ltime(ltime_before.as_str(), device.ltime.as_str(), || self._cache_put(cache_type, cache_key, &device));
         Ok(device)
     }
 
-    fn _clear_caches_if_needed(&self, ltime: &str) {
-        if ltime.is_empty() {
+    // Compares the ltime of a server reply with the ltime of the client, and clears the caches when the server has
+    // loaded a new WURFL file. `ltime_before` is the client ltime when the request was sent.
+    // - same ltime (or none in the reply): the reply is current, `put` runs;
+    // - other ltime, client ltime not changed during the request: the server loaded a new WURFL file. The client
+    //   takes the new ltime, clears the caches, then `put` runs;
+    // - other ltime, client ltime changed during the request: the reply was made with an older WURFL file than the
+    //   one the client knows now. Nothing changes and `put` does not run.
+    // `put` runs with the client ltime locked, so no clear from another thread can come between the check and `put`.
+    // The ltime is not compared as a date, because its format is not part of the server API.
+    fn _sync_ltime<F: FnOnce()>(&self, ltime_before: &str, reply_ltime: &str, put: F) {
+        let mut current = lock_any(&self._ltime);
+        if reply_ltime.is_empty() || *current == reply_ltime {
+            put();
             return;
         }
-        let mut current = lock_any(&self._ltime);
-        if *current != ltime {
-            *current = ltime.to_string();
-            drop(current);
-            self._clear_all_caches();
+        if *current != ltime_before {
+            return;
         }
+        *current = reply_ltime.to_string();
+        self._clear_lookup_caches();
+        put();
+        drop(current);
+        // not under the ltime lock: this clear can wait for an enumeration download
+        self._clear_enumeration_data();
     }
 
     /// get_actual_cache_sizes returns the values of cache size. The first value being the device-id based cache, the second value being
@@ -549,172 +563,120 @@ impl WmClient {
 
     /// get_all_oses returns a `Vec<String>` of all devices device_os capabilities in WM server
     pub fn get_all_oses(&self) -> Result<Vec<String>, WmError> {
-        let os_data = self._load_device_os_data();
-        if os_data.is_some() {
-            let wm_err = os_data.unwrap();
-            return Err(wm_err);
-        }
-
-        let os_guard = self._device_oses.lock();
-        if os_guard.is_ok() {
-            let vec = os_guard.unwrap();
-            let ret_val = vec.to_vec();
-            return Ok(ret_val);
-        } else {
-            let guard_err = os_guard.err().unwrap();
-            return Err(WmError { msg: format!("Cannot retrieve device OS list: {}", guard_err.to_string()) });
-        }
+        self._read_os_data(|data| data.oses.clone())
     }
 
     /// Return a `Vec<String>` containing all the versions for the given `os_name`.
     /// It returns a WmError i case the given `os_name` does not exist
     pub fn get_all_versions_for_os(&self, os_name: &str) -> Result<Vec<String>, WmError> {
-        let mut os_versions: Vec<String> = Vec::new();
-        let os_data = self._load_device_os_data();
-        if os_data.is_some() {
-            let wm_err = os_data.unwrap();
-            return Err(wm_err);
-        }
-
-        let os_ver_map_guard = self._device_os_versions_map.lock();
-        if os_ver_map_guard.is_ok() {
-            let os_ver_map = os_ver_map_guard.unwrap();
-            if os_ver_map.contains_key(os_name) {
-                let os_vers_from_map = os_ver_map.get(os_name).unwrap();
-                for val in os_vers_from_map {
-                    if "" != val.as_str() {
-                        os_versions.push(val.to_string());
-                    }
-                }
+        let versions = self._read_os_data(|data| data.versions.get(os_name).cloned())?;
+        match versions {
+            Some(versions) => {
+                let mut os_versions: Vec<String> = versions.into_iter().filter(|v| !v.is_empty()).collect();
                 os_versions.sort();
                 Ok(os_versions)
-            } else {
-                Err(WmError { msg: format!("Error getting data from WM server: {} does not exist or has no versions", os_name) })
             }
-        } else {
-            let guard_err = os_ver_map_guard.err().unwrap();
-            Err(WmError { msg: format!("Cannot retrieve device OS versions list: {}", guard_err.to_string()) })
+            None => Err(WmError { msg: format!("Error getting data from WM server: {} does not exist or has no versions", os_name) }),
         }
     }
 
     /// Returns the list of all device manufacturers in WURFL Microservice
     pub fn get_all_device_makes(&self) -> Result<Vec<String>, WmError> {
-        let makes_data = self._load_device_makes_data();
-        if makes_data.is_some() {
-            let wm_err = makes_data.unwrap();
-            return Err(wm_err);
-        }
-
-        let guard = self._device_makes.lock();
-        if guard.is_ok() {
-            let vec = guard.unwrap();
-            let ret_val = vec.to_vec();
-            return Ok(ret_val);
-        } else {
-            let guard_err = guard.err().unwrap();
-            return Err(WmError { msg: format!("Cannot retrieve device makes list: {}", guard_err.to_string()) });
-        }
+        self._read_makes_data(|data| data.makes.clone())
     }
 
     /// Returns a list of structs that hold data about model a device and marketing names for the given `brand_name`.
     /// The method returns a WmError in case the `brand_name` does not exist.
     pub fn get_all_devices_for_make(&self, brand_name: String) -> Result<Vec<JSONModelMktName>, WmError> {
-        let makes_data = self._load_device_makes_data();
-        if makes_data.is_some() {
-            let wm_err = makes_data.unwrap();
-            return Err(wm_err);
-        }
-
-        let guard = self._device_makes_map.lock();
-        if guard.is_ok() {
-            let device_makes_map = guard.unwrap();
-            let vec_opt = device_makes_map.get(brand_name.as_str());
-            if vec_opt.is_some() {
-                let mut ret_vec: Vec<JSONModelMktName> = Vec::new();
-                let md_mk_vec = vec_opt.unwrap();
-                for md_mk in md_mk_vec {
-                    let md_mk_copy = JSONModelMktName {
-                        model_name: md_mk.model_name.to_string(),
-                        marketing_name: md_mk.marketing_name.to_string(),
-                    };
-                    ret_vec.push(md_mk_copy);
-                }
-                return Ok(ret_vec);
-            } else {
-                return Err(WmError { msg: format!("Error getting data from WM server: brand {} does not exist or has no devices", brand_name) });
-            }
-        } else {
-            let guard_err = guard.err();
-            return Err(WmError { msg: format!("Error getting data from WM server: {}", guard_err.unwrap().to_string()) });
+        let copy = |models: &Vec<JSONModelMktName>| models.iter()
+            .map(|m| JSONModelMktName { model_name: m.model_name.clone(), marketing_name: m.marketing_name.clone() })
+            .collect::<Vec<_>>();
+        match self._read_makes_data(|data| data.models.get(brand_name.as_str()).map(copy))? {
+            Some(models) => Ok(models),
+            None => Err(WmError { msg: format!("Error getting data from WM server: brand {} does not exist or has no devices", brand_name) }),
         }
     }
 
-    fn _load_device_os_data(&self) -> Option<WmError> {
-        if !lock_any(&self._device_oses).is_empty() {
-            return None;
+    // Reads the OS data with `read`, after a download if it is not loaded yet. `read` runs on the data that is stored
+    // or on the data just downloaded, never on data emptied by a clear from another thread.
+    fn _read_os_data<T, F: Fn(&OsData) -> T>(&self, read: F) -> Result<T, WmError> {
+        {
+            let data = lock_any(&self._os_data);
+            if !data.oses.is_empty() {
+                return Ok(read(&data));
+            }
         }
         // one download at a time: a thread that waits here finds the data loaded by the thread before it
         let _loading = lock_any(&self._os_load_lock);
-        if !lock_any(&self._device_oses).is_empty() {
-            return None;
-        }
-
-        // this struct is a vector holding pairs of os name ("Android") and version ("10.0")
-        let os_version_pairs: Vec<JSONDeviceOsVersions>;
-
-        let result = self.internal_get("/v2/alldeviceosversions/json");
-        match result {
-            Ok(res) => {
-                match res.text() {
-                    Ok(os_vers_str) => {
-                        match serde_json::from_str::<Vec<JSONDeviceOsVersions>>(os_vers_str.as_str()) {
-                            Ok(pairs) => os_version_pairs = pairs,
-                            Err(e) => return Some(WmError { msg: format!("Could not parse device OS data {} ", e) }),
-                        }
-                    }
-                    Err(e) => return Some(WmError { msg: format!("Could not read device OS data {} ", e) }),
-                }
-            } // If we are here, something went wrong during download
-            Err(wm_err) => {
-                return Some(wm_err);
+        {
+            let data = lock_any(&self._os_data);
+            if !data.oses.is_empty() {
+                return Ok(read(&data));
             }
         }
+        let downloaded = self._download_os_data()?;
+        let result = read(&downloaded);
+        *lock_any(&self._os_data) = downloaded;
+        Ok(result)
+    }
 
-        // If we are here, data download succeeded, now let's create the data structure that we'll use to return OS and version enumerations.
-        // this is a map that binds each OS name to a vector of their versions
-        let mut ov_map: HashMap<String, Vec<String>> = HashMap::new();
-
-        // we'll now check if an OS name has already been added to this map,
-        // if not, we'll create a vector to hold the OS versions and add it to the map together with its OS name as key.
-        // If OS name exists in the map, we just get the vector to which is associated and just add the os version value to the vector.
-        // Version number are guaranteed to be unique for each OS name.
-        for ov_item in os_version_pairs {
-            if !ov_map.contains_key(ov_item.device_os.as_str()) {
-                let mut ov: Vec<String> = Vec::new();
-                ov.push(ov_item.device_os_version.clone());
-                ov_map.insert(ov_item.device_os, ov.clone());
-            } else {
-                // we need to the get the vec as mutable to add an item to it
-                let ov_vec_opt = ov_map.get_mut(ov_item.device_os.as_str());
-                let ov_vec = ov_vec_opt.unwrap();
-                ov_vec.push(ov_item.device_os_version);
+    // Same as _read_os_data, for the makes data.
+    fn _read_makes_data<T, F: Fn(&MakesData) -> T>(&self, read: F) -> Result<T, WmError> {
+        {
+            let data = lock_any(&self._makes_data);
+            if !data.makes.is_empty() {
+                return Ok(read(&data));
             }
         }
-
-        // we now use the keys of the map (all OSes) to fill the OSes vector
-        let mut os_vec = lock_any(&self._device_oses);
-        os_vec.clear();
-        let keys = ov_map.keys();
-        for k in keys {
-            os_vec.push(k.to_string());
+        let _loading = lock_any(&self._makes_load_lock);
+        {
+            let data = lock_any(&self._makes_data);
+            if !data.makes.is_empty() {
+                return Ok(read(&data));
+            }
         }
-        os_vec.sort();
+        let downloaded = self._download_makes_data()?;
+        let result = read(&downloaded);
+        *lock_any(&self._makes_data) = downloaded;
+        Ok(result)
+    }
 
-        // fill the wm client field with the results of the previous process
-        let mut dev_os_ver_map = lock_any(&self._device_os_versions_map);
-        dev_os_ver_map.clear();
-        dev_os_ver_map.extend(ov_map);
-        return None;
+    // Downloads all the (OS name, OS version) pairs and groups the versions by OS name.
+    fn _download_os_data(&self) -> Result<OsData, WmError> {
+        let response = self.internal_get("/v2/alldeviceosversions/json")?;
+        let text = response.text().map_err(|e| WmError { msg: format!("Could not read device OS data {} ", e) })?;
+        let pairs = serde_json::from_str::<Vec<JSONDeviceOsVersions>>(text.as_str())
+            .map_err(|e| WmError { msg: format!("Could not parse device OS data {} ", e) })?;
+
+        let mut data = OsData::default();
+        for pair in pairs {
+            data.versions.entry(pair.device_os).or_default().push(pair.device_os_version);
+        }
+        data.oses = data.versions.keys().cloned().collect();
+        data.oses.sort();
+        Ok(data)
+    }
+
+    // Downloads all the (make, model, marketing name) items and groups the models by make.
+    fn _download_makes_data(&self) -> Result<MakesData, WmError> {
+        let response = self.internal_get("/v2/alldevices/json")?;
+        let text = response.text().map_err(|e| WmError { msg: format!("Could not parse device makes data {} ", e) })?;
+        let make_models = serde_json::from_str::<Vec<JSONMakeModel>>(text.as_str())
+            .map_err(|e| WmError { msg: format!("Could not parse device makes data {} ", e) })?;
+
+        let mut data = MakesData::default();
+        for make_model in make_models {
+            data.models.entry(make_model.brand_name).or_default().push(JSONModelMktName {
+                model_name: make_model.model_name,
+                marketing_name: make_model.marketing_name.unwrap_or_default(),
+            });
+        }
+        for models in data.models.values_mut() {
+            models.sort();
+        }
+        data.makes = data.models.keys().cloned().collect();
+        data.makes.sort();
+        Ok(data)
     }
 
     fn internal_get(&self, path: &str) -> Result<Response, WmError> {
@@ -724,79 +686,6 @@ impl WmClient {
             .header("User-Agent", self.get_wm_client_user_agent())
             .send()?;
         check_status(response)
-    }
-
-    fn _load_device_makes_data(&self) -> Option<WmError> {
-        // We lock the shared makeModel cache
-        if !lock_any(&self._device_makes).is_empty() {
-            // cache has already been loaded or refreshed, return None
-            return None;
-        }
-        // one download at a time: a thread that waits here finds the data loaded by the thread before it
-        let _loading = lock_any(&self._makes_load_lock);
-        if !lock_any(&self._device_makes).is_empty() {
-            return None;
-        }
-
-        let mk_models: Vec<JSONMakeModel>;
-        let all_devices_res = self.internal_get("/v2/alldevices/json");
-        match all_devices_res {
-            Ok(res) => {
-                let res_string = res.text();
-                if res_string.is_ok() {
-                    let _res: Result<Vec<JSONMakeModel>, serde_json::Error> = serde_json::from_str(res_string.unwrap().as_str());
-                    if _res.is_ok() {
-                        mk_models = _res.unwrap();
-                    } else {
-                        return Some(WmError { msg: format!("Could not parse device makes data {} ", _res.err().unwrap().to_string()) });
-                    }
-                } else {
-                    let err = res_string.err();
-                    return Some(WmError { msg: format!("Could not parse device makes data {} ", err.unwrap().to_string()) });
-                }
-            }
-            Err(wm_err) => {
-                return Some(wm_err);
-            }
-        }
-
-        let mut dev_makes_map: HashMap<String, Vec<JSONModelMktName>> = HashMap::new();
-        for make_model in mk_models {
-            let mut marketing_name = "".to_string();
-            if make_model.marketing_name.is_some() {
-                marketing_name = make_model.marketing_name.unwrap();
-            }
-
-
-            let md_mk_name = JSONModelMktName {
-                model_name: make_model.model_name.to_string(),
-                marketing_name,
-            };
-            if !dev_makes_map.contains_key(make_model.brand_name.as_str()) {
-                let mut model_market_names: Vec<JSONModelMktName> = Vec::new();
-                model_market_names.push(md_mk_name);
-                dev_makes_map.insert(make_model.brand_name, model_market_names);
-            } else {
-                let model_market_names_opt = dev_makes_map.get_mut(make_model.brand_name.as_str());
-                let model_market_vec = model_market_names_opt.unwrap();
-                model_market_vec.push(md_mk_name);
-            }
-        }
-        let mut dev_makes_vec = lock_any(&self._device_makes);
-        dev_makes_vec.clear();
-        let keys = dev_makes_map.keys();
-        for k in keys {
-            dev_makes_vec.push(k.to_string());
-        }
-        dev_makes_vec.sort();
-        for models in dev_makes_map.values_mut() {
-            models.sort();
-        }
-        // fill the wm client field with the results of the previous process
-        let mut dev_make_model_map = lock_any(&self._device_makes_map);
-        dev_make_model_map.clear();
-        dev_make_model_map.extend(dev_makes_map);
-        return None;
     }
 }
 

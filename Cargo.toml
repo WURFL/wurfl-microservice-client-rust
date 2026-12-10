@@ -1,6 +1,6 @@
 [package]
 name = "wmclient"
-version = "0.3.0"
+version = "0.3.1"
 authors = ["Andrea Castello <support@scientiamobile.com>"]
 edition = "2021"
 license = "Apache-2.0"

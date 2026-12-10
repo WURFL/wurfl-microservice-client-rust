@@ -1,3 +1,11 @@
+### 0.3.1
+Fixes for one client shared by many threads (`Arc<WmClient>`) when the server loads a new WURFL file. No API change.
+- A lookup could put a device detected with the old WURFL file into the cache after the clear. Cache hits then returned the old data until the entry left the cache. A reply made with the old file could also set the client ltime back
+- `get_all_versions_for_os` and `get_all_devices_for_make` could fail for every name until the next server reload: a clear could empty the version or model data but not the list
+- `get_all_oses` and `get_all_device_makes` could return an empty list as success when a clear came during the call
+- A download of enumeration data that started before a server reload could be stored after the clear
+- Regression tests for these cases (local stub server). `RACE_SECS` and `RACE_BURN` make longer runs
+
 ### 0.3.0
 No breaking changes: existing code compiles and works as before.
 

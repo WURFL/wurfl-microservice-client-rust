@@ -811,3 +811,193 @@ fn new_error_message_keeps_the_cause() {
     assert!(msg.starts_with("Unable to create WURFL Microservice client: unable to get info from WM server"), "{}", msg);
     assert!(msg.contains("503"), "{}", msg);
 }
+
+// --- races when the server loads a new WURFL file while threads share one client ----------------------------
+// The stress tests run for RACE_SECS seconds (default 2). RACE_BURN starts that many busy threads, so that the
+// test threads are paused more often, as on a busy machine. Example of a long run:
+// RACE_SECS=60 RACE_BURN=48 cargo test --release --lib race_ -- --nocapture
+
+fn race_secs() -> u64 {
+    std::env::var("RACE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(2)
+}
+
+fn burners(stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
+    let n: usize = std::env::var("RACE_BURN").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (0..n).map(|_| {
+        let s = Arc::clone(stop);
+        std::thread::spawn(move || while !s.load(Ordering::Relaxed) { std::hint::spin_loop(); })
+    }).collect()
+}
+
+// getinfo answers a new ltime on every call: each get_info makes the client clear its caches
+fn reloading_enum_server() -> StubServer {
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    StubServer::start(Box::new(move |route, _| match route {
+        "/v2/getinfo/json" => StubReply::ok(info_body(format!("L{}", n.fetch_add(1, Ordering::SeqCst)).as_str())),
+        "/v2/alldeviceosversions/json" => StubReply::ok(r#"[{"device_os":"Android","device_os_version":"9"}]"#.to_string()),
+        "/v2/alldevices/json" => StubReply::ok(r#"[{"brand_name":"A","model_name":"m1"}]"#.to_string()),
+        _ => base_reply(route, "L0"),
+    }))
+}
+
+// Server whose ltime the test sets: the reply carries the ltime the server had when the request arrived.
+// A request whose body contains `slow_body` is answered after 500 ms; the returned flag is set when it arrives.
+fn settable_ltime_server(ltime: &Arc<Mutex<String>>, slow_body: &'static str) -> (StubServer, Arc<AtomicBool>) {
+    let h = Arc::clone(ltime);
+    let slow_arrived = Arc::new(AtomicBool::new(false));
+    let arrived = Arc::clone(&slow_arrived);
+    let server = StubServer::start(Box::new(move |route, body| {
+        let lt = h.lock().unwrap().clone();
+        let mut r = base_reply(route, lt.as_str());
+        if !slow_body.is_empty() && body.contains(slow_body) {
+            r.delay_ms = 500;
+            arrived.store(true, Ordering::SeqCst);
+        }
+        r
+    }));
+    (server, slow_arrived)
+}
+
+// A reply made with the old WURFL file arrives after another thread saw the new one: it must not be cached
+// and the client ltime must not go back.
+#[test]
+fn race_old_reply_after_reload_is_not_cached() {
+    let ltime = Arc::new(Mutex::new("L1".to_string()));
+    let (server, slow_arrived) = settable_ltime_server(&ltime, "slow-ua");
+    let mut c = server.client();
+    c.set_cache_size(100);
+    let client = Arc::new(c);
+    let c2 = Arc::clone(&client);
+    let slow = std::thread::spawn(move || c2.lookup_useragent("slow-ua".to_string()).unwrap());
+    while !slow_arrived.load(Ordering::SeqCst) { // the slow request is at the server, with ltime L1
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    *ltime.lock().unwrap() = "L2".to_string(); // server loads a new WURFL file
+    assert_eq!("L2", client.lookup_useragent("other-ua".to_string()).unwrap().ltime);
+    assert_eq!("L1", slow.join().unwrap().ltime);
+
+    assert_eq!("L2", *client._ltime.lock().unwrap(), "client ltime went back");
+    assert_eq!("L2", client.lookup_useragent("slow-ua".to_string()).unwrap().ltime, "old device served from cache");
+}
+
+// Lookups from many threads while the server loads a new WURFL file. After the reload no cache hit may
+// return a device made with the old file.
+#[test]
+fn race_no_old_device_in_cache_after_reload() {
+    let deadline = std::time::Instant::now() + Duration::from_secs(race_secs());
+    let burn_stop = Arc::new(AtomicBool::new(false));
+    let burn = burners(&burn_stop);
+    let mut rounds = 0;
+    let mut found = None;
+    while std::time::Instant::now() < deadline && found.is_none() {
+        rounds += 1;
+        let ltime = Arc::new(Mutex::new("L1".to_string()));
+        let (server, _) = settable_ltime_server(&ltime, "");
+        let mut c = server.client();
+        c.set_cache_size(100000);
+        let client = Arc::new(c);
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..8).map(|t| {
+            let (c, s) = (Arc::clone(&client), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut uas = vec![];
+                let mut i = 0;
+                while !s.load(Ordering::Relaxed) {
+                    let ua = format!("ua-{}-{}", t, i);
+                    c.lookup_useragent(ua.clone()).unwrap();
+                    uas.push(ua);
+                    i += 1;
+                }
+                uas
+            })
+        }).collect();
+        std::thread::sleep(Duration::from_millis(20));
+        *ltime.lock().unwrap() = "L2".to_string();
+        std::thread::sleep(Duration::from_millis(20));
+        stop.store(true, Ordering::SeqCst);
+        let uas: Vec<String> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        // from now on every reply carries L2: no later clear can remove an old entry
+        client.lookup_useragent("sync".to_string()).unwrap();
+        let old_hits = uas.iter().filter(|ua| {
+            let hits = client.get_cache_stats().ua_hits;
+            let d = client.lookup_useragent(ua.to_string()).unwrap();
+            client.get_cache_stats().ua_hits > hits && d.ltime == "L1"
+        }).count();
+        if old_hits > 0 {
+            found = Some((rounds, uas.len(), old_hits));
+        }
+    }
+    burn_stop.store(true, Ordering::SeqCst);
+    burn.into_iter().for_each(|b| b.join().unwrap());
+    println!("rounds={} found={:?} (round, lookups, old cache hits)", rounds, found);
+    assert!(found.is_none(), "device of the old WURFL file kept in cache: {:?}", found);
+}
+
+// Enumeration calls while other threads see a new WURFL file again and again: a call must never return an
+// empty list as success.
+#[test]
+fn race_enumeration_never_returns_empty_ok() {
+    let server = reloading_enum_server();
+    let client = Arc::new(server.client());
+    let stop = Arc::new(AtomicBool::new(false));
+    let burn = burners(&stop);
+    let empty = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut threads = vec![];
+    for _ in 0..4 {
+        let (c, s) = (Arc::clone(&client), Arc::clone(&stop));
+        threads.push(std::thread::spawn(move || while !s.load(Ordering::Relaxed) { c.get_info().unwrap(); }));
+    }
+    for _ in 0..4 {
+        let (c, s, e) = (Arc::clone(&client), Arc::clone(&stop), Arc::clone(&empty));
+        threads.push(std::thread::spawn(move || while !s.load(Ordering::Relaxed) {
+            if c.get_all_oses().unwrap().is_empty() { e.fetch_add(1, Ordering::SeqCst); }
+            if c.get_all_device_makes().unwrap().is_empty() { e.fetch_add(1, Ordering::SeqCst); }
+        }));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(race_secs());
+    while std::time::Instant::now() < deadline && empty.load(Ordering::SeqCst) < 5 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::SeqCst);
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    burn.into_iter().for_each(|b| b.join().unwrap());
+    assert_eq!(0, empty.load(Ordering::SeqCst), "empty enumeration returned as success");
+}
+
+// Enumeration loads while the server loads a new WURFL file. When the threads stop, the lists and the
+// per-name data must agree: an OS or make that is listed must also give its versions or models.
+#[test]
+fn race_enumeration_list_and_map_stay_in_step() {
+    let server = reloading_enum_server();
+    let client = Arc::new(server.client());
+    let deadline = std::time::Instant::now() + Duration::from_secs(race_secs());
+    let burn_stop = Arc::new(AtomicBool::new(false));
+    let burn = burners(&burn_stop);
+    let mut reloads = 0;
+    let mut failure = None;
+    while std::time::Instant::now() < deadline && failure.is_none() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..4).map(|_| {
+            let (c, s) = (Arc::clone(&client), Arc::clone(&stop));
+            std::thread::spawn(move || while !s.load(Ordering::Relaxed) {
+                let _ = c.get_all_oses();
+                let _ = c.get_all_device_makes();
+            })
+        }).collect();
+        for _ in 0..20 {
+            client.get_info().unwrap();
+            reloads += 1;
+        }
+        stop.store(true, Ordering::SeqCst);
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        if let Err(e) = client.get_all_versions_for_os("Android") {
+            failure = Some(format!("after {} reloads: {}", reloads, e.msg));
+        } else if let Err(e) = client.get_all_devices_for_make("A".to_string()) {
+            failure = Some(format!("after {} reloads: {}", reloads, e.msg));
+        }
+    }
+    burn_stop.store(true, Ordering::SeqCst);
+    burn.into_iter().for_each(|b| b.join().unwrap());
+    println!("reloads={} failure={:?}", reloads, failure);
+    assert!(failure.is_none(), "list and map out of step: {:?}", failure);
+}
