@@ -30,44 +30,44 @@ fn ua_headers(ua: &str) -> HashMap<String, String> {
 // understand that WURFL has been reloaded, so it clears its caches and stores the new ltime.
 #[test]
 fn lookup_headers_clears_caches_when_server_ltime_changes() {
-    let mut client = test_client();
-    let server_ltime = client._ltime.clone();
+    let client = test_client();
+    let server_ltime = client._ltime.lock().unwrap().clone();
 
     client.lookup_headers(ua_headers(UA_1)).unwrap();
     assert_eq!((0, 1), client.get_actual_cache_sizes());
 
     // as if the server had reloaded the WURFL file after the client got its ltime
-    client._ltime = STALE_LTIME.to_string();
+    *client._ltime.lock().unwrap() = STALE_LTIME.to_string();
     client.lookup_headers(ua_headers(UA_2)).unwrap();
 
-    assert_eq!(server_ltime, client._ltime);
+    assert_eq!(server_ltime, *client._ltime.lock().unwrap());
     // the entry cached before the reload is gone, only the new one is there
     assert_eq!((0, 1), client.get_actual_cache_sizes());
 }
 
 #[test]
 fn lookup_useragent_clears_caches_when_server_ltime_changes() {
-    let mut client = test_client();
-    let server_ltime = client._ltime.clone();
+    let client = test_client();
+    let server_ltime = client._ltime.lock().unwrap().clone();
 
     client.lookup_useragent(UA_1.to_string()).unwrap();
-    client._ltime = STALE_LTIME.to_string();
+    *client._ltime.lock().unwrap() = STALE_LTIME.to_string();
     client.lookup_useragent(UA_2.to_string()).unwrap();
 
-    assert_eq!(server_ltime, client._ltime);
+    assert_eq!(server_ltime, *client._ltime.lock().unwrap());
     assert_eq!((0, 1), client.get_actual_cache_sizes());
 }
 
 #[test]
 fn lookup_device_id_clears_caches_when_server_ltime_changes() {
-    let mut client = test_client();
-    let server_ltime = client._ltime.clone();
+    let client = test_client();
+    let server_ltime = client._ltime.lock().unwrap().clone();
 
     client.lookup_device_id("apple_iphone_ver17".to_string()).unwrap();
     assert_eq!((1, 0), client.get_actual_cache_sizes());
-    client._ltime = STALE_LTIME.to_string();
+    *client._ltime.lock().unwrap() = STALE_LTIME.to_string();
     client.lookup_device_id("generic".to_string()).unwrap();
 
-    assert_eq!(server_ltime, client._ltime);
+    assert_eq!(server_ltime, *client._ltime.lock().unwrap());
     assert_eq!((1, 0), client.get_actual_cache_sizes());
 }

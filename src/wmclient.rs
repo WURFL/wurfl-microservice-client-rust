@@ -9,6 +9,16 @@
  * Copyright (c) ScientiaMobile, Inc.
  * http://www.scientiamobile.com
  */
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use reqwest::blocking::Response;
+
+use crate::cache::Cache;
+use crate::model::{CacheKeyType, CacheStats, JSONDeviceData, JSONDeviceOsVersions, JSONInfoData, JSONMakeModel, JSONModelMktName, Request, WmError};
+
 pub const DEVICE_ID_CACHE_TYPE: &str = "dId-cache";
 pub const USERAGENT_CACHE_TYPE: &str = "ua-cache";
 const DEFAULT_CONTENT_TYPE: &str = "application/json";
@@ -46,9 +56,49 @@ pub struct WmClient {
     _device_os_versions_map: Mutex<HashMap<String, Vec<String>>>,
     // List of all device OSes
     _device_oses: Mutex<Vec<String>>,
-    _ltime: String,
+    // held during the download of the enumeration data, so that concurrent first calls download it once
+    _os_load_lock: Mutex<()>,
+    _makes_load_lock: Mutex<()>,
+    // load time of the WURFL file on the server: when it changes, the caches are cleared
+    _ltime: Mutex<String>,
+    _cache_key_type: CacheKeyType,
+    _stats: StatsCounters,
     _http_client: reqwest::blocking::Client,
 }
+
+// Cache hit and miss counters. Counted only when a cache is set (see set_cache_size).
+struct StatsCounters {
+    ua_hits: AtomicU64,
+    ua_misses: AtomicU64,
+    device_id_hits: AtomicU64,
+    device_id_misses: AtomicU64,
+    last_reset: Mutex<SystemTime>,
+}
+
+impl StatsCounters {
+    fn new() -> StatsCounters {
+        StatsCounters {
+            ua_hits: AtomicU64::new(0),
+            ua_misses: AtomicU64::new(0),
+            device_id_hits: AtomicU64::new(0),
+            device_id_misses: AtomicU64::new(0),
+            last_reset: Mutex::new(SystemTime::now()),
+        }
+    }
+
+    fn count(&self, cache_type: &str, hit: bool) {
+        let counter = match (cache_type == DEVICE_ID_CACHE_TYPE, hit) {
+            (false, true) => &self.ua_hits,
+            (false, false) => &self.ua_misses,
+            (true, true) => &self.device_id_hits,
+            (true, false) => &self.device_id_misses,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// Separator between header values in a cache key. It cannot be part of a header value.
+const CACHE_KEY_SEPARATOR: char = '\0';
 
 impl WmClient {
     /// Creates a new instance of the WURFL microservice client.
@@ -57,7 +107,14 @@ impl WmClient {
     /// use wmclient::WmClient;
     /// let client = WmClient::new("http", "localhost", "8080", "");
     /// ```
+    ///
+    /// `scheme` must be "http" or "https". `base_uri` is an optional path prefix of the server; leading and trailing
+    /// "/" are ignored ("wm", "/wm" and "/wm/" are the same).
     pub fn new(scheme: &str, host: &str, port: &str, base_uri: &str) -> Result<WmClient, WmError> {
+        const ERR_PREFIX: &str = "Unable to create WURFL Microservice client";
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(WmError { msg: format!("{}: unsupported scheme '{}', use http or https", ERR_PREFIX, scheme) });
+        }
         let st_cap = vec![];
         let req_st_cap = vec![];
         let req_v_cap = vec![];
@@ -79,7 +136,7 @@ impl WmClient {
             _scheme: scheme.to_string(),
             _host: host.to_string(),
             _port: port.to_string(),
-            _base_uri: base_uri.to_string(),
+            _base_uri: base_uri.trim_matches('/').to_string(),
             static_caps: st_cap,
             virtual_caps: v_cap,
             requested_static_caps: Some(req_st_cap),
@@ -91,27 +148,31 @@ impl WmClient {
             _device_makes_map: Mutex::new(d_mm),
             _device_os_versions_map: Mutex::new(d_ovm),
             _device_oses: Mutex::new(d_oses),
-            _ltime: "0".to_string(),
+            _os_load_lock: Mutex::new(()),
+            _makes_load_lock: Mutex::new(()),
+            _ltime: Mutex::new("0".to_string()),
+            _cache_key_type: CacheKeyType::default(),
+            _stats: StatsCounters::new(),
             _http_client: http_client,
         };
 
-        let info_res = wm_client.get_info();
-        if let Ok(info) = info_res {
-            wm_client.important_headers = info.important_headers.clone();
-            wm_client.static_caps = info.static_caps.clone();
-            wm_client.static_caps.sort();
-            wm_client.virtual_caps = info.virtual_caps.clone();
-            wm_client.virtual_caps.sort();
-            wm_client._ltime = info.ltime;
-            Ok(wm_client)
-        } else {
-            Err(WmError { msg: "Unable to create WURFL Microservice client: unable to get info from WM server".to_string() })
+        // get_info also stores the server ltime
+        match wm_client.get_info() {
+            Ok(info) => {
+                wm_client.important_headers = info.important_headers.clone();
+                wm_client.static_caps = info.static_caps.clone();
+                wm_client.static_caps.sort();
+                wm_client.virtual_caps = info.virtual_caps.clone();
+                wm_client.virtual_caps.sort();
+                Ok(wm_client)
+            }
+            Err(e) => Err(WmError { msg: format!("{}: unable to get info from WM server: {}", ERR_PREFIX, e.msg) }),
         }
     }
 
     /// Returns the version of this Rust client API
     pub fn get_api_version(&self) -> &str {
-        "0.2.1"
+        "0.3.0"
     }
 
     /// sets the overall HTTP timeout in milliseconds
@@ -150,18 +211,16 @@ impl WmClient {
     ///     println!("Server version: {}", info.wm_version);
     ///     println!("WURFL API version: {}", info.wurfl_api_version);
     ///     println!("WURFL file info: {}", info.wurfl_info);
+    /// ```
+    /// If the server reports that it loaded the WURFL file again, the client caches are cleared.
     pub fn get_info(&self) -> Result<JSONInfoData, WmError> {
-        let url = self._create_url("/v2/getinfo/json");
-        let response = self._http_client.get(url.as_str())
-            .header("content-type", DEFAULT_CONTENT_TYPE)
-            .header("User-Agent", self.get_wm_client_user_agent())
-            .send()?;
+        let response = self.internal_get("/v2/getinfo/json")?;
 
         let info_res = response.json::<JSONInfoData>();
         if info_res.is_ok() {
             let info = info_res.unwrap();
-            let result = Ok(info);
-            return result;
+            self._clear_caches_if_needed(info.ltime.as_str());
+            return Ok(info);
         } else {
             let serde_err = info_res.err();
             if serde_err.is_some() {
@@ -174,170 +233,155 @@ impl WmClient {
 
     /// lookup_useragent - Searches WURFL device data using the given user-agent for detection.
     /// Passing an empty string as user-agent will return a "generic" device.
-    pub fn lookup_useragent(&mut self, user_agent: String) -> Result<JSONDeviceData, WmError> {
-        let mut headers = HashMap::new();
-        headers.insert("User-Agent".to_string(), user_agent);
-        let cache_key = self._get_user_agent_cache_key(headers.clone()).unwrap();
+    /// The returned device is a copy of the cached one: see `lookup_useragent_shared` to avoid the copy.
+    pub fn lookup_useragent(&self, user_agent: String) -> Result<JSONDeviceData, WmError> {
+        self.lookup_useragent_shared(user_agent).map(unshare)
+    }
 
-        // First: cache lookup
-        if self._cache.is_some() {
-            let device_opt = self._cache.as_ref().unwrap().get(USERAGENT_CACHE_TYPE.to_string(), cache_key.clone());
-            if device_opt.is_some() {
-                let d = device_opt.unwrap();
-                return Ok(d);
-            }
+    /// Same as `lookup_useragent`, but the device is returned as a shared `Arc` and is not copied from the cache.
+    /// With many capabilities (the default is all of them) this makes a cache hit much faster.
+    pub fn lookup_useragent_shared(&self, user_agent: String) -> Result<Arc<JSONDeviceData>, WmError> {
+        let cache_key = self._cache_key(|name| if name == "User-Agent" { Some(user_agent.as_str()) } else { None });
+        if let Some(device) = self._cache_get(USERAGENT_CACHE_TYPE, cache_key.as_str()) {
+            return Ok(device);
         }
 
-
-        let json_request = Request::new(Some(headers.clone()),
+        let mut headers = HashMap::with_capacity(1);
+        headers.insert("User-Agent".to_string(), user_agent);
+        let json_request = Request::new(Some(headers),
                                         self.requested_static_caps.clone(),
                                         self.requested_virtual_caps.clone(), None);
-        let result = self._internal_lookup(json_request, "/v2/lookupuseragent/json".to_string());
-        if result.is_ok() {
-            let device = result.unwrap();
-
-            // check if server WURFL.xml has been updated and, if so, clear caches
-            self._clear_caches_if_needed(device.ltime.clone());
-            if self._cache.is_some() {
-                self._cache.as_ref().unwrap().put(USERAGENT_CACHE_TYPE.to_string(), cache_key, device.clone());
-            }
-            return Ok(device);
-        } else {
-            return Err(result.err().unwrap());
-        }
+        let device = Arc::new(self._internal_lookup(json_request, "/v2/lookupuseragent/json")?);
+        self._cache_put(USERAGENT_CACHE_TYPE, cache_key, &device);
+        Ok(device)
     }
 
     /// lookup_device_id - Searches WURFL device data using its wurfl_id value.
     /// Passing an empty or not existing wurfl_id value will make client return a WmError
-    pub fn lookup_device_id(&mut self, device_id: String) -> Result<JSONDeviceData, WmError> {
+    /// The returned device is a copy of the cached one: see `lookup_device_id_shared` to avoid the copy.
+    pub fn lookup_device_id(&self, device_id: String) -> Result<JSONDeviceData, WmError> {
+        self.lookup_device_id_shared(device_id).map(unshare)
+    }
 
-        // First: cache lookup
-        if self._cache.is_some() {
-            let device_opt = self._cache.as_ref().unwrap().get(DEVICE_ID_CACHE_TYPE.to_string(), device_id.clone());
-            if device_opt.is_some() {
-                let device_ref = device_opt.unwrap();
-                let device = JSONDeviceData {
-                    capabilities: device_ref.capabilities.clone(),
-                    error: device_ref.error.clone(),
-                    mtime: device_ref.mtime,
-                    ltime: device_ref.ltime,
-                };
-                return Ok(device);
-            }
+    /// Same as `lookup_device_id`, but the device is returned as a shared `Arc` and is not copied from the cache.
+    pub fn lookup_device_id_shared(&self, device_id: String) -> Result<Arc<JSONDeviceData>, WmError> {
+        if let Some(device) = self._cache_get(DEVICE_ID_CACHE_TYPE, device_id.as_str()) {
+            return Ok(device);
         }
 
         let json_request = Request::new(None,
                                         self.requested_static_caps.clone(),
                                         self.requested_virtual_caps.clone(), Some(device_id.clone()));
-        let result = self._internal_lookup(json_request, "/v2/lookupdeviceid/json".to_string());
-        if result.is_ok() {
-            let device = result.unwrap();
-
-            // check if server WURFL.xml has been updated and, if so, clear caches
-            self._clear_caches_if_needed(device.ltime.clone());
-
-            if self._cache.is_some() {
-                self._cache.as_ref().unwrap().put(DEVICE_ID_CACHE_TYPE.to_string(), device_id, device.clone());
-            }
-            return Ok(device);
-        } else {
-            return Err(result.err().unwrap());
-        }
+        let device = Arc::new(self._internal_lookup(json_request, "/v2/lookupdeviceid/json")?);
+        self._cache_put(DEVICE_ID_CACHE_TYPE, device_id, &device);
+        Ok(device)
     }
 
     /// lookup_headers - Performs a device detection based on HTTP request headers that can be passed in any data structures that implement the
     /// `IntoIterator` trait (for example: HashMap or Hyper framework HeaderMap.
-    pub fn lookup_headers<U, V, T: IntoIterator<Item=(U, V)>>(&mut self, in_headers: T) -> Result<JSONDeviceData, WmError> where
+    /// Header names are case-insensitive. A header value that is not valid UTF-8 is converted with
+    /// `String::from_utf8_lossy`.
+    /// The returned device is a copy of the cached one: see `lookup_headers_shared` to avoid the copy.
+    pub fn lookup_headers<U, V, T: IntoIterator<Item=(U, V)>>(&self, in_headers: T) -> Result<JSONDeviceData, WmError> where
         U: ToString,
         V: AsRef<[u8]> {
-        let mut headers: HashMap<String, String> = HashMap::new();
+        self.lookup_headers_shared(in_headers).map(unshare)
+    }
 
-        // first: make all headers lowercase
-        let mut lower_key_map: HashMap<String, String> = HashMap::new();
+    /// Same as `lookup_headers`, but the device is returned as a shared `Arc` and is not copied from the cache.
+    pub fn lookup_headers_shared<U, V, T: IntoIterator<Item=(U, V)>>(&self, in_headers: T) -> Result<Arc<JSONDeviceData>, WmError> where
+        U: ToString,
+        V: AsRef<[u8]> {
+        // Keep only the headers the server uses, with their name cased as the server sends it.
+        // One slot for each important header; a later header with the same name replaces an earlier one.
+        let mut values: Vec<Option<String>> = vec![None; self.important_headers.len()];
         for (key, value) in in_headers {
-            lower_key_map.insert(key.to_string().to_lowercase(), from_utf8(value.as_ref()).unwrap().to_string());
+            let name = key.to_string();
+            if let Some(i) = self.important_headers.iter().position(|ih| ih.eq_ignore_ascii_case(name.as_str())) {
+                values[i] = Some(String::from_utf8_lossy(value.as_ref()).into_owned());
+            }
         }
+        let value_of = |i: usize| values[i].as_deref().filter(|v| !v.is_empty());
 
-        // copy important headers with the headers name properly cased.
         let ihs = &self.important_headers;
-        for ih_name in ihs {
-            let h_value = lower_key_map.get(ih_name.to_lowercase().as_str());
-            if h_value.is_some() && !h_value.unwrap().is_empty() {
-                headers.insert(ih_name.to_string(), h_value.unwrap().to_string());
-            }
-        }
-        let cache_key = self._get_user_agent_cache_key(headers.clone()).unwrap();
-
-        // Create the request object
-        let mut request = Request::new(Some(headers), self.requested_static_caps.clone(), self.requested_virtual_caps.clone(), None);
-
-        // Do a cache lookup
-        if self._cache.is_some() {
-            let device_opt = self._cache.as_ref().unwrap().get(USERAGENT_CACHE_TYPE.to_string(), cache_key.clone());
-
-            if device_opt.is_some() {
-                let d = device_opt.unwrap();
-                return Ok(d);
-            }
-        }
-
-        request.requested_caps = self.requested_static_caps.clone();
-        request.requested_vcaps = self.requested_virtual_caps.clone();
-
-
-        let device_res = self._internal_lookup(request, "/v2/lookuprequest/json".to_string());
-        if device_res.is_ok() {
-            let device = device_res.unwrap();
-            // check if server WURFL.xml has been updated and, if so, clear caches
-            self._clear_caches_if_needed(device.ltime.clone());
-            if self._cache.is_some() {
-                self._cache.as_ref().unwrap().put(USERAGENT_CACHE_TYPE.to_string(), cache_key, device.clone());
-            }
+        let cache_key = self._cache_key(|name| ihs.iter().position(|ih| ih == name).and_then(value_of));
+        if let Some(device) = self._cache_get(USERAGENT_CACHE_TYPE, cache_key.as_str()) {
             return Ok(device);
-        } else {
-            return Err(device_res.err().unwrap());
         }
+
+        let mut headers: HashMap<String, String> = HashMap::new();
+        for (i, ih_name) in self.important_headers.iter().enumerate() {
+            if let Some(v) = value_of(i) {
+                headers.insert(ih_name.to_string(), v.to_string());
+            }
+        }
+        let request = Request::new(Some(headers), self.requested_static_caps.clone(), self.requested_virtual_caps.clone(), None);
+        let device = Arc::new(self._internal_lookup(request, "/v2/lookuprequest/json")?);
+        self._cache_put(USERAGENT_CACHE_TYPE, cache_key, &device);
+        Ok(device)
+    }
+
+    /// Sets how the key of the user-agent (headers) cache is built. Default: `CacheKeyType::Plain`.
+    /// - `Plain`: fastest lookups, more memory (each entry holds the full header text).
+    /// - `Md5Hashed`: fixed 32-character keys, less memory with long headers, slower lookups (MD5 for each lookup).
+    ///
+    /// Changing the key type clears the caches.
+    pub fn set_cache_type(&mut self, key_type: CacheKeyType) {
+        self._cache_key_type = key_type;
+        self.clear_caches();
+    }
+
+    /// Returns the cache hit and miss counters since the client was created or since the last
+    /// `reset_cache_stats`. Lookups are counted only when a cache is set (see `set_cache_size`).
+    pub fn get_cache_stats(&self) -> CacheStats {
+        CacheStats {
+            ua_hits: self._stats.ua_hits.load(Ordering::Relaxed),
+            ua_misses: self._stats.ua_misses.load(Ordering::Relaxed),
+            device_id_hits: self._stats.device_id_hits.load(Ordering::Relaxed),
+            device_id_misses: self._stats.device_id_misses.load(Ordering::Relaxed),
+            last_reset: *lock_any(&self._stats.last_reset),
+        }
+    }
+
+    /// Sets the cache hit and miss counters to zero. The cache content does not change.
+    pub fn reset_cache_stats(&self) {
+        let mut last_reset = lock_any(&self._stats.last_reset);
+        self._stats.ua_hits.store(0, Ordering::Relaxed);
+        self._stats.ua_misses.store(0, Ordering::Relaxed);
+        self._stats.device_id_hits.store(0, Ordering::Relaxed);
+        self._stats.device_id_misses.store(0, Ordering::Relaxed);
+        *last_reset = SystemTime::now();
+    }
+
+    /// Returns the cache key type in use. See `set_cache_type`.
+    pub fn get_cache_type(&self) -> CacheKeyType {
+        self._cache_key_type
     }
 
     /// Clear all the caches in this client
     pub fn clear_caches(&mut self) {
+        self._clear_all_caches();
+    }
+
+    // Clears the lookup caches and the enumeration data. Needs only &self, so that get_info can call it.
+    fn _clear_all_caches(&self) {
         // This one clears the caches that associates headers to devices and WURFL IDs to devices
-        if self._cache.is_some() {
-            self._cache.as_ref().unwrap().clear();
+        if let Some(cache) = self._cache.as_ref() {
+            cache.clear();
         }
 
         // the following calls clear frequently used "enumeration fields" which is very time consuming
-        // to download every time
-        let mk_md_lock_res = self._make_models.lock();
-        if mk_md_lock_res.is_ok() {
-            let mut make_models = mk_md_lock_res.unwrap();
-            make_models.clear();
-        }
-
-        let dev_makes_lock_guard = self._device_makes.lock();
-        if dev_makes_lock_guard.is_ok() {
-            let mut device_makes = dev_makes_lock_guard.unwrap();
-            device_makes.clear();
-            let dev_makes_map_guard = self._device_makes_map.lock();
-            if dev_makes_map_guard.is_ok() {
-                dev_makes_map_guard.unwrap().clear();
-            }
-        }
-
-        let dev_os_lock_res = self._device_oses.lock();
-        if dev_os_lock_res.is_ok() {
-            let mut device_oses = dev_os_lock_res.unwrap();
-            device_oses.clear();
-        }
-
-        let os_ver_map_lock_res = self._device_os_versions_map.lock();
-        if os_ver_map_lock_res.is_ok() {
-            let mut os_ver_map = os_ver_map_lock_res.unwrap();
-            os_ver_map.clear();
-        }
+        // to download every time. A poisoned lock is used anyway: the data is cleared, so nothing half written stays.
+        lock_any(&self._make_models).clear();
+        lock_any(&self._device_makes).clear();
+        lock_any(&self._device_makes_map).clear();
+        lock_any(&self._device_oses).clear();
+        lock_any(&self._device_os_versions_map).clear();
     }
 
     /// Sets the new cache size. Changing cache size will result in a cache purge.
+    /// The size applies to the user-agent (headers) cache; the device-id cache has a fixed size of 20000 entries.
+    /// The cache key type set with `set_cache_type` is kept.
     pub fn set_cache_size(&mut self, ua_max_entries: usize) {
         self._cache = Some(Cache::new(ua_max_entries));
     }
@@ -349,45 +393,46 @@ impl WmClient {
         return format!("{}://{}:{}{}", self._scheme.as_str(), self._host.as_str(), self._port.as_str(), path);
     }
 
-    fn _get_user_agent_cache_key(&self, headers: HashMap<String, String>) -> Option<String> {
-        let mut key = String::new();
-        // Using important headers array preserves header name order
+    // Cache key of the user-agent (headers) cache. `value_of` returns the value of a header from its name as the
+    // server sends it in important_headers. The values are taken in important_headers order, each one followed by a
+    // separator, so that ("ab", "c") and ("a", "bc") give different keys. A missing header and an empty one are equal.
+    fn _cache_key<'a, F: Fn(&str) -> Option<&'a str>>(&self, value_of: F) -> String {
+        let mut key = String::with_capacity(256);
         for hname in &self.important_headers {
-            if !hname.is_empty() {
-                let h_val = headers.get(hname.as_str());
-                if h_val.is_some() {
-                    key = key + h_val.unwrap().as_str();
-                }
+            if let Some(v) = value_of(hname.as_str()) {
+                key.push_str(v);
             }
+            key.push(CACHE_KEY_SEPARATOR);
         }
-        let digest = md5::compute(key);
-        //let str_digest = format!("{:x}", digest);
-        let str_digest = String::from_utf8_lossy(digest.as_ref());
-        return Some(str_digest.to_string());
+        match self._cache_key_type {
+            CacheKeyType::Plain => key,
+            CacheKeyType::Md5Hashed => format!("{:x}", md5::compute(key.as_bytes())),
+        }
+    }
+
+    // Cache key for a header map (header names cased as the server sends them in important_headers).
+    #[cfg(test)]
+    fn _get_user_agent_cache_key(&self, headers: &HashMap<String, String>) -> String {
+        self._cache_key(|name| headers.get(name).map(|v| v.as_str()))
+    }
+
+    fn _cache_get(&self, cache_type: &str, key: &str) -> Option<Arc<JSONDeviceData>> {
+        let cache = self._cache.as_ref()?;
+        let device = cache.get_shared(cache_type, key);
+        self._stats.count(cache_type, device.is_some());
+        device
+    }
+
+    fn _cache_put(&self, cache_type: &str, key: String, device: &Arc<JSONDeviceData>) {
+        if let Some(cache) = self._cache.as_ref() {
+            cache.put_shared(cache_type, key, Arc::clone(device));
+        }
     }
 
     fn get_wm_client_user_agent(&self) -> String {
         let mut ua = String::new();
         ua = ua + "rust-wmclient-api-" + self.get_api_version();
         return ua;
-    }
-
-    // Performs a GET request and returns the response body as a JSON String that can be unmarshalled
-    fn _internal_get(&self, endpoint: String) -> Result<String, WmError> {
-        let url = self._create_url(endpoint.as_str());
-        let response = self._http_client.get(url.as_str())
-            .header("content-type", DEFAULT_CONTENT_TYPE)
-            .header("User-Agent", self.get_wm_client_user_agent())
-            .send()?;
-
-        let result = response.text();
-        return if result.is_ok() {
-            Ok(result.unwrap())
-        } else {
-            let err = result.err().unwrap();
-            let msg = format!("Unable to perform get for path {}. Error {}", url, err.to_string());
-            Err(WmError { msg })
-        };
     }
 
     /// set_requested_static_capabilities - set list of standard static capabilities to return with the detected device.
@@ -460,23 +505,36 @@ impl WmClient {
         self.clear_caches();
     }
 
-    fn _internal_lookup(&self, request: Request, path: String) -> Result<JSONDeviceData, WmError> {
-        let url = self._create_url(path.as_str());
+    // Sends a lookup request. A response with an HTTP error status or with a server error message is returned as
+    // WmError. When the response carries a new ltime, the caches are cleared before the caller stores the result.
+    fn _internal_lookup(&self, request: Request, path: &str) -> Result<JSONDeviceData, WmError> {
+        let url = self._create_url(path);
 
         let response = self._http_client.post(url.as_str())
             .header("Content-type", DEFAULT_CONTENT_TYPE)
             .header("User-Agent", self.get_wm_client_user_agent().as_str())
             .json(&request)
             .send()?;
+        let response = check_status(response)?;
 
         let device = response.json::<JSONDeviceData>()?;
+        if !device.error.is_empty() {
+            return Err(WmError { msg: device.error });
+        }
+        // check if server WURFL.xml has been updated and, if so, clear caches
+        self._clear_caches_if_needed(device.ltime.as_str());
         Ok(device)
     }
 
-    fn _clear_caches_if_needed(&mut self, ltime: String) {
-        if ltime.len() > 0 && self._ltime != ltime {
-            self._ltime = ltime.to_string();
-            self.clear_caches();
+    fn _clear_caches_if_needed(&self, ltime: &str) {
+        if ltime.is_empty() {
+            return;
+        }
+        let mut current = lock_any(&self._ltime);
+        if *current != ltime {
+            *current = ltime.to_string();
+            drop(current);
+            self._clear_all_caches();
         }
     }
 
@@ -489,7 +547,7 @@ impl WmClient {
         return (0, 0);
     }
 
-    /// get_all_oses returns a vec<String> of all devices device_os capabilities in WM server
+    /// get_all_oses returns a `Vec<String>` of all devices device_os capabilities in WM server
     pub fn get_all_oses(&self) -> Result<Vec<String>, WmError> {
         let os_data = self._load_device_os_data();
         if os_data.is_some() {
@@ -508,7 +566,7 @@ impl WmClient {
         }
     }
 
-    /// Return a Vec<String> containing all the versions for the given `os_name`.
+    /// Return a `Vec<String>` containing all the versions for the given `os_name`.
     /// It returns a WmError i case the given `os_name` does not exist
     pub fn get_all_versions_for_os(&self, os_name: &str) -> Result<Vec<String>, WmError> {
         let mut os_versions: Vec<String> = Vec::new();
@@ -592,30 +650,29 @@ impl WmClient {
     }
 
     fn _load_device_os_data(&self) -> Option<WmError> {
-        let os_guard = self._device_oses.lock();
-        if os_guard.is_ok() {
-            let os_vec = os_guard.unwrap();
-            if !os_vec.is_empty() {
-                return None;
-            }
-        } else {
-            let err_msg = os_guard.as_ref().err().unwrap();
-            return Some(WmError { msg: err_msg.to_string() });
+        if !lock_any(&self._device_oses).is_empty() {
+            return None;
+        }
+        // one download at a time: a thread that waits here finds the data loaded by the thread before it
+        let _loading = lock_any(&self._os_load_lock);
+        if !lock_any(&self._device_oses).is_empty() {
+            return None;
         }
 
         // this struct is a vector holding pairs of os name ("Android") and version ("10.0")
-        let mut os_version_pairs: Vec<JSONDeviceOsVersions> = Vec::with_capacity(1000);
+        let os_version_pairs: Vec<JSONDeviceOsVersions>;
 
         let result = self.internal_get("/v2/alldeviceosversions/json");
         match result {
             Ok(res) => {
-                let res_string = res.text();
-                if res_string.is_ok() {
-                    let os_vers_str = res_string.unwrap();
-                    let _res: Result<Vec<JSONDeviceOsVersions>, serde_json::Error> = serde_json::from_str(os_vers_str.as_str());
-                    if _res.is_ok() {
-                        os_version_pairs = _res.unwrap();
+                match res.text() {
+                    Ok(os_vers_str) => {
+                        match serde_json::from_str::<Vec<JSONDeviceOsVersions>>(os_vers_str.as_str()) {
+                            Ok(pairs) => os_version_pairs = pairs,
+                            Err(e) => return Some(WmError { msg: format!("Could not parse device OS data {} ", e) }),
+                        }
                     }
+                    Err(e) => return Some(WmError { msg: format!("Could not read device OS data {} ", e) }),
                 }
             } // If we are here, something went wrong during download
             Err(wm_err) => {
@@ -645,17 +702,16 @@ impl WmClient {
         }
 
         // we now use the keys of the map (all OSes) to fill the OSes vector
-        let dev_os_guard = self._device_oses.lock();
-        let mut os_vec = dev_os_guard.unwrap();
+        let mut os_vec = lock_any(&self._device_oses);
         os_vec.clear();
         let keys = ov_map.keys();
         for k in keys {
             os_vec.push(k.to_string());
         }
+        os_vec.sort();
 
         // fill the wm client field with the results of the previous process
-        let dev_os_ver_map_guard = self._device_os_versions_map.lock();
-        let mut dev_os_ver_map = dev_os_ver_map_guard.unwrap();
+        let mut dev_os_ver_map = lock_any(&self._device_os_versions_map);
         dev_os_ver_map.clear();
         dev_os_ver_map.extend(ov_map);
         return None;
@@ -667,21 +723,19 @@ impl WmClient {
             .header("content-type", DEFAULT_CONTENT_TYPE)
             .header("User-Agent", self.get_wm_client_user_agent())
             .send()?;
-        Ok(response)
+        check_status(response)
     }
 
     fn _load_device_makes_data(&self) -> Option<WmError> {
         // We lock the shared makeModel cache
-        let dev_makes_guard = self._device_makes.lock();
-        if !dev_makes_guard.is_ok() {
-            let err = dev_makes_guard.err().unwrap();
-            return Some(WmError { msg: format!("Cannot download device makes data: {}", err.to_string()) });
-        } else {
-            let dev_makes = dev_makes_guard.unwrap();
-            if dev_makes.len() > 0 {
-                // cache has already been loaded or refreshed, return None
-                return None;
-            }
+        if !lock_any(&self._device_makes).is_empty() {
+            // cache has already been loaded or refreshed, return None
+            return None;
+        }
+        // one download at a time: a thread that waits here finds the data loaded by the thread before it
+        let _loading = lock_any(&self._makes_load_lock);
+        if !lock_any(&self._device_makes).is_empty() {
+            return None;
         }
 
         let mk_models: Vec<JSONMakeModel>;
@@ -728,25 +782,50 @@ impl WmClient {
                 model_market_vec.push(md_mk_name);
             }
         }
-        let dev_makes_guard = self._device_makes.lock();
-        let mut dev_makes_vec = dev_makes_guard.unwrap();
+        let mut dev_makes_vec = lock_any(&self._device_makes);
         dev_makes_vec.clear();
         let keys = dev_makes_map.keys();
         for k in keys {
             dev_makes_vec.push(k.to_string());
         }
+        dev_makes_vec.sort();
+        for models in dev_makes_map.values_mut() {
+            models.sort();
+        }
         // fill the wm client field with the results of the previous process
-        let dev_make_model_map_guard = self._device_makes_map.lock();
-        // We can unwrap safely since we know we created it.
-        let mut dev_make_model_map = dev_make_model_map_guard.unwrap();
+        let mut dev_make_model_map = lock_any(&self._device_makes_map);
         dev_make_model_map.clear();
         dev_make_model_map.extend(dev_makes_map);
         return None;
     }
 }
 
-impl Drop for WmClient {
-    fn drop(&mut self) {
-        self.clear_caches();
-    }
+
+// Returns the copy of a shared device: no copy when nobody else holds it (no cache), one copy otherwise.
+fn unshare(device: Arc<JSONDeviceData>) -> JSONDeviceData {
+    Arc::try_unwrap(device).unwrap_or_else(|shared| (*shared).clone())
 }
+
+// Locks a mutex, also when a thread panicked while it held the lock.
+fn lock_any<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// Turns an HTTP error status into a WmError that names the status and the request path.
+fn check_status(response: Response) -> Result<Response, WmError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let path = response.url().path().to_string();
+    let body = response.text().unwrap_or_default();
+    Err(WmError { msg: format!("Error getting data from WM server: HTTP status {} for {} {}", status, path, body.trim()) })
+}
+
+// Tests that use private items of WmClient. Compiled only for `cargo test`.
+#[cfg(test)]
+#[path = "wmclient_internal_test.rs"]
+mod internal_test;
+#[cfg(test)]
+#[path = "wmclient_stub_test.rs"]
+mod stub_test;
